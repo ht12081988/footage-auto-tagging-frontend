@@ -2,19 +2,34 @@
 
 import { API_BASE_URL } from "@/config";
 import { useEffect, useState, useRef } from "react";
+import dynamic from "next/dynamic";
+import VideoPoseOverlay, { OverlayMode } from "./VideoPoseOverlay";
+
+const ThreeDPoseViewer = dynamic(() => import("./ThreeDPoseViewer"), {
+    ssr: false,
+    loading: () => (
+        <div className="flex items-center justify-center h-64 text-on-surface-variant text-xs animate-pulse">
+            Loading 3D WebGL Engine...
+        </div>
+    )
+});
 
 export default function VideoModal({ id, initialTime, onClose }: { id: string, initialTime?: number, onClose: () => void }) {
     const [video, setVideo] = useState<any>(null);
     const [detections, setDetections] = useState<any[]>([]);
     const [plates, setPlates] = useState<any[]>([]);
     const [captions, setCaptions] = useState<any[]>([]);
-    const [activeTab, setActiveTab] = useState<"objects" | "plates" | "semantic">("objects");
+    const [sam3dPoses, setSam3dPoses] = useState<any[]>([]);
+    const [overlayMode, setOverlayMode] = useState<OverlayMode>("3d-mesh");
+    const [activeTab, setActiveTab] = useState<"objects" | "plates" | "semantic" | "3dpose">("objects");
     const [selectedDetectionId, setSelectedDetectionId] = useState<number | null>(null);
     const [selectedPlateId, setSelectedPlateId] = useState<number | null>(null);
     const [selectedCaptionId, setSelectedCaptionId] = useState<number | null>(null);
+    const [selected3DTrackId, setSelected3DTrackId] = useState<number | null>(null);
     const [loading, setLoading] = useState(true);
     const [filterQuery, setFilterQuery] = useState("");
     const [currentTime, setCurrentTime] = useState(0);
+    const [isPlaying, setIsPlaying] = useState(false);
     const [videoSize, setVideoSize] = useState({ width: 16, height: 9 });
     const [isSidebarOpen, setIsSidebarOpen] = useState(true);
     const [hoveredBucket, setHoveredBucket] = useState<any | null>(null);
@@ -25,6 +40,7 @@ export default function VideoModal({ id, initialTime, onClose }: { id: string, i
     const [reprocessTags, setReprocessTags] = useState(false);
     const [reprocessOCR, setReprocessOCR] = useState(false);
     const [reprocessSemantic, setReprocessSemantic] = useState(false);
+    const [reprocessZeroshot, setReprocessZeroshot] = useState(false);
     const [isReprocessing, setIsReprocessing] = useState(false);
 
     const videoRef = useRef<HTMLVideoElement>(null);
@@ -37,6 +53,41 @@ export default function VideoModal({ id, initialTime, onClose }: { id: string, i
             document.exitFullscreen();
         }
     };
+
+    // Smooth 60fps time tracking during playback for real-time skeleton / mesh animation
+    useEffect(() => {
+        let animId: number;
+        const vid = videoRef.current;
+        if (!vid) return;
+
+        const handlePlay = () => {
+            const step = () => {
+                if (vid && !vid.paused && !vid.ended) {
+                    setCurrentTime(vid.currentTime);
+                    animId = requestAnimationFrame(step);
+                }
+            };
+            animId = requestAnimationFrame(step);
+        };
+
+        const handlePauseOrSeek = () => {
+            cancelAnimationFrame(animId);
+            if (vid) setCurrentTime(vid.currentTime);
+        };
+
+        vid.addEventListener("play", handlePlay);
+        vid.addEventListener("pause", handlePauseOrSeek);
+        vid.addEventListener("seeking", handlePauseOrSeek);
+        vid.addEventListener("seeked", handlePauseOrSeek);
+
+        return () => {
+            cancelAnimationFrame(animId);
+            vid.removeEventListener("play", handlePlay);
+            vid.removeEventListener("pause", handlePauseOrSeek);
+            vid.removeEventListener("seeking", handlePauseOrSeek);
+            vid.removeEventListener("seeked", handlePauseOrSeek);
+        };
+    }, [video]);
 
     useEffect(() => {
         let interval: NodeJS.Timeout | null = null;
@@ -63,21 +114,27 @@ export default function VideoModal({ id, initialTime, onClose }: { id: string, i
                     if (interval) clearInterval(interval);
                     
                     if (vidData.status === 'completed') {
-                        const [detRes, plateRes, captionRes] = await Promise.all([
+                        const [detRes, plateRes, captionRes, sam3dRes] = await Promise.all([
                             fetch(`${API_BASE_URL}/videos/${id}/detections?operator_id=${operatorId}`),
                             fetch(`${API_BASE_URL}/videos/${id}/plates?operator_id=${operatorId}`),
-                            fetch(`${API_BASE_URL}/videos/${id}/captions?operator_id=${operatorId}`)
+                            fetch(`${API_BASE_URL}/videos/${id}/captions?operator_id=${operatorId}`),
+                            fetch(`${API_BASE_URL}/videos/${id}/sam3d?operator_id=${operatorId}`)
                         ]);
                         
-                        const [detData, plateData, captionData] = await Promise.all([
+                        const [detData, plateData, captionData, sam3dData] = await Promise.all([
                             detRes.json(),
                             plateRes.json(),
-                            captionRes.json()
+                            captionRes.json(),
+                            sam3dRes.ok ? sam3dRes.json() : []
                         ]);
                         
                         setDetections(detData);
                         setPlates(plateData);
                         setCaptions(captionData);
+                        setSam3dPoses(Array.isArray(sam3dData) ? sam3dData : []);
+                        if (Array.isArray(sam3dData) && sam3dData.length > 0) {
+                            setOverlayMode("3d-mesh");
+                        }
                     }
                 }
             } catch (err) {
@@ -169,6 +226,7 @@ export default function VideoModal({ id, initialTime, onClose }: { id: string, i
         formData.append("process_tags", reprocessTags.toString());
         formData.append("process_ocr", reprocessOCR.toString());
         formData.append("process_semantic", reprocessSemantic.toString());
+        formData.append("process_zeroshot", reprocessZeroshot.toString());
         if (operatorId !== null) formData.append("operator_id", operatorId.toString());
 
         try {
@@ -217,8 +275,10 @@ export default function VideoModal({ id, initialTime, onClose }: { id: string, i
             return detections.filter(d => d.object_type.toLowerCase().includes(query));
         } else if (activeTab === "plates") {
             return plates.filter(p => p.plate_number.toLowerCase().includes(query));
-        } else {
+        } else if (activeTab === "semantic") {
             return captions.filter(c => (c.caption || "").toLowerCase().includes(query));
+        } else {
+            return sam3dPoses.filter(s => (s.track_id ? `track ${s.track_id}` : 'person 3d mesh').toLowerCase().includes(query));
         }
     };
 
@@ -246,6 +306,13 @@ export default function VideoModal({ id, initialTime, onClose }: { id: string, i
             text: 'text-[#FBBC05]',
             border: 'border-[#FBBC05]/30',
             shadow: 'shadow-[0_0_12px_rgba(251,188,5,0.45)]'
+        },
+        "3dpose": {
+            active: 'bg-[#00E5FF]',
+            hover: 'hover:bg-[#00E5FF]/60',
+            text: 'text-[#00E5FF]',
+            border: 'border-[#00E5FF]/30',
+            shadow: 'shadow-[0_0_12px_rgba(0,229,255,0.45)]'
         }
     }[activeTab];
 
@@ -265,6 +332,8 @@ export default function VideoModal({ id, initialTime, onClose }: { id: string, i
             items = plates.filter(p => p.timestamp_sec >= start && p.timestamp_sec < end);
         } else if (activeTab === "semantic") {
             items = captions.filter(c => c.timestamp_sec >= start && c.timestamp_sec < end);
+        } else if (activeTab === "3dpose") {
+            items = sam3dPoses.filter(s => s.timestamp_sec >= start && s.timestamp_sec < end);
         }
         
         return {
@@ -336,9 +405,13 @@ export default function VideoModal({ id, initialTime, onClose }: { id: string, i
                                         <input type="checkbox" checked={reprocessOCR} onChange={e => setReprocessOCR(e.target.checked)} disabled={!reprocessTags} className="accent-primary" />
                                         Licence Plates
                                     </label>
-                                    <label className="flex items-center gap-2 cursor-pointer text-[12px] font-bold">
+                                    <label className="flex items-center gap-2 text-sm font-medium">
                                         <input type="checkbox" checked={reprocessSemantic} onChange={e => setReprocessSemantic(e.target.checked)} className="accent-primary" />
-                                        Semantic Search
+                                        Generate Semantics
+                                    </label>
+                                    <label className="flex items-center gap-2 text-sm font-medium">
+                                        <input type="checkbox" checked={reprocessZeroshot} onChange={e => setReprocessZeroshot(e.target.checked)} className="accent-primary" />
+                                        Zero-Shot Targets (PaliGemma)
                                     </label>
                                 </div>
                                 <div className="flex gap-2">
@@ -349,6 +422,59 @@ export default function VideoModal({ id, initialTime, onClose }: { id: string, i
                                 </div>
                             </div>
                         )}
+                        {/* Overlay Mode Switcher for SAM 3D */}
+                        {(video?.process_sam3d || sam3dPoses.length > 0) && (
+                            <div className="flex items-center bg-[#0c1224] border border-[#00E5FF]/30 rounded-lg p-0.5 shadow-[0_0_15px_rgba(0,229,255,0.15)] mr-2">
+                                <span className="text-[10px] font-mono font-bold text-[#00E5FF] px-2 uppercase tracking-wider hidden sm:inline">
+                                    3D Visual:
+                                </span>
+                                <button
+                                    onClick={() => setOverlayMode("2d")}
+                                    className={`px-2 py-1 text-[11px] font-bold rounded flex items-center gap-1 transition-all ${
+                                        overlayMode === "2d" 
+                                            ? "bg-[#00E5FF] text-black shadow-[0_0_8px_#00E5FF]" 
+                                            : "text-on-surface-variant hover:text-white"
+                                    }`}
+                                    title="2D Contour Outline"
+                                >
+                                    🔘 2D Contour
+                                </button>
+                                <button
+                                    onClick={() => setOverlayMode("3d-mesh")}
+                                    className={`px-2 py-1 text-[11px] font-bold rounded flex items-center gap-1 transition-all ${
+                                        overlayMode === "3d-mesh" 
+                                            ? "bg-[#00E5FF] text-black shadow-[0_0_8px_#00E5FF]" 
+                                            : "text-on-surface-variant hover:text-white"
+                                    }`}
+                                    title="Projected 3D Mesh"
+                                >
+                                    🧊 3D Mesh
+                                </button>
+                                <button
+                                    onClick={() => setOverlayMode("3d-skeleton")}
+                                    className={`px-2 py-1 text-[11px] font-bold rounded flex items-center gap-1 transition-all ${
+                                        overlayMode === "3d-skeleton" 
+                                            ? "bg-[#00E5FF] text-black shadow-[0_0_8px_#00E5FF]" 
+                                            : "text-on-surface-variant hover:text-white"
+                                    }`}
+                                    title="70-Joint 3D Skeleton"
+                                >
+                                    🦴 3D Skeleton
+                                </button>
+                                <button
+                                    onClick={() => setOverlayMode("none")}
+                                    className={`px-2 py-1 text-[11px] font-bold rounded transition-all ${
+                                        overlayMode === "none" 
+                                            ? "bg-surface-variant text-on-surface" 
+                                            : "text-on-surface-variant/60 hover:text-white"
+                                    }`}
+                                    title="Disable 3D Overlay"
+                                >
+                                    🚫 Off
+                                </button>
+                            </div>
+                        )}
+
                         <button onClick={() => setShowReprocess(!showReprocess)} className={`px-4 py-2 border ${showReprocess ? 'border-primary text-primary' : 'border-outline-variant/20 text-on-surface-variant'} rounded text-[12px] font-bold hover:bg-surface-container-highest transition-colors flex items-center gap-2 uppercase tracking-wider`}>
                             <span className="material-symbols-outlined text-[16px]">magic_button</span> Enhance
                         </button>
@@ -388,10 +514,13 @@ export default function VideoModal({ id, initialTime, onClose }: { id: string, i
                              src={video.filepath.startsWith('http') ? video.filepath : `${API_BASE_URL}/uploads/${encodeURIComponent(video.filepath.split('\\').pop() || video.filepath.split('/').pop() || "")}`}
                             onTimeUpdate={(e) => setCurrentTime(e.currentTarget.currentTime)}
                             onPlay={() => {
+                                setIsPlaying(true);
                                 setSelectedDetectionId(null);
                                 setSelectedPlateId(null);
                                 setSelectedCaptionId(null);
                             }}
+                            onPause={() => setIsPlaying(false)}
+                            onEnded={() => setIsPlaying(false)}
                             onLoadedMetadata={(e) => {
                                 setVideoSize({ width: e.currentTarget.videoWidth, height: e.currentTarget.videoHeight });
                                 if (initialTime !== undefined) {
@@ -402,8 +531,19 @@ export default function VideoModal({ id, initialTime, onClose }: { id: string, i
                             Your browser does not support the video tag.
                         </video>
                         
+                        {/* SAM 3D Pose & Mesh SVG Overlay */}
+                        <VideoPoseOverlay 
+                            currentTime={currentTime}
+                            overlayMode={overlayMode}
+                            detections={detections}
+                            sam3dPoses={sam3dPoses}
+                            selectedDetectionId={selectedDetectionId}
+                            videoSize={videoSize}
+                        />
+
                         {/* Bounding Boxes / Polygons Overlay */}
-                        <div className="absolute m-auto top-0 bottom-0 left-0 right-0 max-w-full max-h-full pointer-events-none" style={{ aspectRatio: `${videoSize.width} / ${videoSize.height}` }}>
+                        {overlayMode === "2d" && (
+                            <div className="absolute m-auto top-0 bottom-0 left-0 right-0 max-w-full max-h-full pointer-events-none" style={{ aspectRatio: `${videoSize.width} / ${videoSize.height}` }}>
                             
                             {/* SVG Polygons for Segmented Detections */}
                             <svg
@@ -518,7 +658,7 @@ export default function VideoModal({ id, initialTime, onClose }: { id: string, i
                                             scale: isSelected ? '1.1' : '1'
                                         }}
                                     >
-                                        {det.object_type} {det.track_id !== null && `#${det.track_id}`} {(det.confidence * 100).toFixed(0)}%
+                                        {det.object_type} {det.track_id !== null && `#${det.track_id}`} {(det.confidence * 100).toFixed(0)}% {det.severity && `| ${det.severity.toUpperCase()}`}
                                     </div>
                                 );
                             })}
@@ -576,7 +716,9 @@ export default function VideoModal({ id, initialTime, onClose }: { id: string, i
                                                 scale: isSelected ? '1.05' : '1'
                                             }}
                                         >
-                                            {det.object_type} {det.track_id !== null && `#${det.track_id}`} {(det.confidence * 100).toFixed(0)}%
+                                            <span className={baseColorClass}>
+                                                {det.object_type} {det.track_id !== null && `#${det.track_id}`} {(det.confidence * 100).toFixed(0)}% {det.severity && `| ${det.severity.toUpperCase()}`}
+                                            </span>
                                         </div>
                                     </div>
                                 );
@@ -639,6 +781,7 @@ export default function VideoModal({ id, initialTime, onClose }: { id: string, i
                                 );
                             })}
                         </div>
+                    )}
                     </div>
                 </div>
 
@@ -779,20 +922,32 @@ export default function VideoModal({ id, initialTime, onClose }: { id: string, i
                     <div className="p-6 pb-4">
                         <h3 className="text-[14px] font-bold text-on-surface mb-4">Detection Insights</h3>
                         <div className="relative">
-                            <span className="material-symbols-outlined absolute left-3 top-1/2 -translate-y-1/2 text-[18px] text-on-surface-variant">search</span>
-                            <input 
-                                type="text"
-                                placeholder={
-                                    activeTab === "objects" 
-                                        ? "Filter classes..." 
-                                        : activeTab === "plates" 
-                                            ? "Search plates..." 
-                                            : "Search scenes..."
-                                } 
-                                value={filterQuery}
-                                onChange={(e) => setFilterQuery(e.target.value)}
-                                className="w-full bg-surface-container border border-outline-variant/20 rounded px-10 py-2.5 text-[13px] text-on-surface placeholder:text-on-surface-variant/50 focus:outline-none focus:border-primary/50 transition-colors"
-                            />
+                            {activeTab !== "3dpose" ? (
+                                <div className="relative">
+                                    <span className="material-symbols-outlined absolute left-3 top-1/2 -translate-y-1/2 text-[18px] text-on-surface-variant">search</span>
+                                    <input 
+                                        type="text"
+                                        placeholder={
+                                            activeTab === "objects" 
+                                                ? "Filter classes..." 
+                                                : activeTab === "plates" 
+                                                    ? "Search plates..." 
+                                                    : "Search scenes..."
+                                        } 
+                                        value={filterQuery}
+                                        onChange={(e) => setFilterQuery(e.target.value)}
+                                        className="w-full bg-surface-container border border-outline-variant/20 rounded px-10 py-2.5 text-[13px] text-on-surface placeholder:text-on-surface-variant/50 focus:outline-none focus:border-primary/50 transition-colors"
+                                    />
+                                </div>
+                            ) : (
+                                <div className="flex items-center justify-between px-3 py-2 bg-[#00E5FF]/10 rounded border border-[#00E5FF]/20 text-xs">
+                                    <div className="flex items-center gap-2 text-[#00E5FF] font-bold">
+                                        <span className="material-symbols-outlined text-[18px]">view_in_ar</span>
+                                        <span>3D Motion Simulation Active</span>
+                                    </div>
+                                    <span className="text-[10px] font-mono text-[#00E5FF]/80">60 FPS Real-time</span>
+                                </div>
+                            )}
                         </div>
                     </div>
 
@@ -831,6 +986,21 @@ export default function VideoModal({ id, initialTime, onClose }: { id: string, i
                             <span className="material-symbols-outlined text-[15px]">description</span>
                             Semantic ({captions.length})
                         </button>
+
+                        {/* Conditional 5th Tab: SAM 3D Pose & Mesh */}
+                        {(video?.process_sam3d || sam3dPoses.length > 0) && (
+                            <button 
+                                onClick={() => { setActiveTab("3dpose"); setFilterQuery(""); }}
+                                className={`flex-grow py-3 text-[11px] font-bold uppercase tracking-wider flex items-center justify-center gap-1.5 border-b-2 transition-all ${
+                                    activeTab === "3dpose" 
+                                        ? "border-[#00E5FF] text-[#00E5FF] bg-[#00E5FF]/10 shadow-[0_0_12px_rgba(0,229,255,0.2)]" 
+                                        : "border-transparent text-[#00E5FF]/70 hover:text-[#00E5FF]"
+                                }`}
+                            >
+                                <span className="material-symbols-outlined text-[15px]">view_in_ar</span>
+                                3D Mesh
+                            </button>
+                        )}
                     </div>
 
                     <div className="flex-1 overflow-y-auto px-6 pb-6 space-y-3 custom-scrollbar">
@@ -862,6 +1032,15 @@ export default function VideoModal({ id, initialTime, onClose }: { id: string, i
                                             </span>
                                             <span className={`font-bold text-[14px] flex items-center gap-1 ${isLowConf ? 'text-error' : 'text-on-surface capitalize'}`}>
                                                 {isLowConf ? `Unrecognized (May Be "${det.object_type.toUpperCase()}")` : det.object_type}
+                                                {det.severity && (
+                                                    <span className={`text-[10px] uppercase tracking-wider font-bold px-1.5 py-0.5 rounded ml-2 ${
+                                                        det.severity === 'High' ? 'bg-error/20 text-error' :
+                                                        det.severity === 'Medium' ? 'bg-[#FBBC05]/20 text-[#FBBC05]' :
+                                                        'bg-[#34A853]/20 text-[#34A853]'
+                                                    }`}>
+                                                        Severity: {det.severity}
+                                                    </span>
+                                                )}
                                                 {det.track_id !== null && (
                                                     <span className="text-[11px] font-mono text-primary bg-primary/10 px-1 rounded">#{det.track_id.toString().padStart(2, '0')}</span>
                                                 )}
@@ -971,7 +1150,35 @@ export default function VideoModal({ id, initialTime, onClose }: { id: string, i
                             );
                         })}
 
-                        {filteredItems.length === 0 && (
+                        {activeTab === "3dpose" && (
+                            <div className="space-y-3 animate-in fade-in duration-300">
+                                <ThreeDPoseViewer 
+                                    poses={sam3dPoses}
+                                    currentTime={currentTime}
+                                    duration={video?.duration || 14}
+                                    isPlaying={isPlaying}
+                                    onTogglePlay={() => {
+                                        if (videoRef.current) {
+                                            if (videoRef.current.paused) {
+                                                videoRef.current.play();
+                                            } else {
+                                                videoRef.current.pause();
+                                            }
+                                        }
+                                    }}
+                                    onSeek={(t) => {
+                                        if (videoRef.current) {
+                                            videoRef.current.currentTime = t;
+                                            setCurrentTime(t);
+                                        }
+                                    }}
+                                    selectedTrackId={selected3DTrackId}
+                                    onSelectTrackId={(tId) => setSelected3DTrackId(tId)}
+                                />
+                            </div>
+                        )}
+
+                        {activeTab !== "3dpose" && filteredItems.length === 0 && (
                             <div className="text-center py-10 text-on-surface-variant text-[13px]">
                                 No items found matching "{filterQuery}"
                             </div>

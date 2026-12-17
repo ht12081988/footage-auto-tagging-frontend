@@ -3,6 +3,7 @@
 import { API_BASE_URL } from "@/config";
 import { useState } from "react";
 import { useRouter } from "next/navigation";
+import Layout from "@/components/Layout";
 
 export default function UploadPage() {
     const [file, setFile] = useState<File | null>(null);
@@ -28,8 +29,15 @@ export default function UploadPage() {
         setUploading(true);
         setError("");
 
+        const opStr = localStorage.getItem("sentinel_operator");
+        let operatorId = "";
+        if (opStr) {
+            operatorId = JSON.parse(opStr).id;
+        }
+
         const formData = new FormData();
         formData.append("file", file);
+        formData.append("operator_id", operatorId);
 
         try {
             const res = await fetch(`${API_BASE_URL}/upload`, {
@@ -49,7 +57,8 @@ export default function UploadPage() {
     };
 
     return (
-        <div className="max-w-2xl mx-auto">
+        <Layout activePage="upload">
+            <div className="max-w-2xl mx-auto py-8">
             <h1 className="text-3xl font-bold mb-6 text-white">Upload Footage</h1>
             
             <div 
@@ -102,6 +111,7 @@ export default function UploadPage() {
             )}
             
             {error && <p className="mt-4 text-red-400 bg-red-900/20 p-3 rounded-lg border border-red-900/50">{error}</p>}
-        </div>
+            </div>
+        </Layout>
     );
 }

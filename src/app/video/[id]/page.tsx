@@ -4,28 +4,78 @@ import { API_BASE_URL } from "@/config";
 import { useEffect, useState, useRef } from "react";
 import { useRouter, useSearchParams } from "next/navigation";
 import Layout from "@/components/Layout";
+import VideoPoseOverlay, { OverlayMode } from "@/components/VideoPoseOverlay";
+import ThreeDPoseViewer from "@/components/ThreeDPoseViewer";
+
+const mergeActions = (actions: any[]) => {
+    const merged: any[] = [];
+    const groups: Record<string, any[]> = {};
+    
+    // Group by track_id and action_class
+    actions.forEach(a => {
+        const key = `${a.track_id}-${a.action_class}`;
+        if (!groups[key]) groups[key] = [];
+        groups[key].push(a);
+    });
+    
+    Object.values(groups).forEach(group => {
+        // Sort by start time
+        group.sort((a, b) => a.start_timestamp_sec - b.start_timestamp_sec);
+        
+        let current = { ...group[0] };
+        for (let i = 1; i < group.length; i++) {
+            const next = group[i];
+            // If overlapping or contiguous (allow 0.1s gap)
+            if (current.end_timestamp_sec >= next.start_timestamp_sec - 0.1) {
+                current.end_timestamp_sec = Math.max(current.end_timestamp_sec, next.end_timestamp_sec);
+                current.confidence = Math.max(current.confidence, next.confidence);
+            } else {
+                merged.push(current);
+                current = { ...next };
+            }
+        }
+        merged.push(current);
+    });
+    
+    // Sort all merged actions chronologically
+    merged.sort((a, b) => a.start_timestamp_sec - b.start_timestamp_sec);
+    return merged;
+};
 
 export default function VideoDetailPage({ params }: { params: { id: string } }) {
     const [video, setVideo] = useState<any>(null);
     const [detections, setDetections] = useState<any[]>([]);
     const [plates, setPlates] = useState<any[]>([]);
     const [captions, setCaptions] = useState<any[]>([]);
-    const [activeTab, setActiveTab] = useState<"objects" | "plates" | "semantic">("objects");
+    const [actions, setActions] = useState<any[]>([]);
+    const [sam3dPoses, setSam3dPoses] = useState<any[]>([]);
+    const [activeTab, setActiveTab] = useState<"objects" | "plates" | "semantic" | "actions" | "3dpose">("objects");
     const [selectedDetectionId, setSelectedDetectionId] = useState<number | null>(null);
     const [selectedPlateId, setSelectedPlateId] = useState<number | null>(null);
     const [selectedCaptionId, setSelectedCaptionId] = useState<number | null>(null);
+    const [selectedActionId, setSelectedActionId] = useState<string | null>(null);
+    const [selected3DTrackId, setSelected3DTrackId] = useState<number | null>(null);
+    const [overlayMode, setOverlayMode] = useState<OverlayMode>("2d");
     const [loading, setLoading] = useState(true);
     const [filterQuery, setFilterQuery] = useState("");
     const [currentTime, setCurrentTime] = useState(0);
+    const [isPlaying, setIsPlaying] = useState(false);
     const [videoSize, setVideoSize] = useState({ width: 16, height: 9 });
     const [isSidebarOpen, setIsSidebarOpen] = useState(true);
     const [showOverlays, setShowOverlays] = useState(true);
+    const [showSkeleton, setShowSkeleton] = useState(true);
     
     // Reprocess state
     const [showReprocess, setShowReprocess] = useState(false);
     const [reprocessTags, setReprocessTags] = useState(false);
     const [reprocessOCR, setReprocessOCR] = useState(false);
     const [reprocessSemantic, setReprocessSemantic] = useState(false);
+    const [reprocessPose, setReprocessPose] = useState(false);
+    const [reprocessX3D, setReprocessX3D] = useState(false);
+    const [reprocessSAM3D, setReprocessSAM3D] = useState(false);
+    const [reprocessPothole, setReprocessPothole] = useState(true);
+    const [reprocessFilterPothole, setReprocessFilterPothole] = useState(true);
+    const [reprocessTrackerType, setReprocessTrackerType] = useState("bytetrack.yaml");
     const [isReprocessing, setIsReprocessing] = useState(false);
 
     const [progressPct, setProgressPct] = useState(0);
@@ -60,6 +110,9 @@ export default function VideoDetailPage({ params }: { params: { id: string } }) 
         }
     };
 
+    const formatTime = (time: number) => {
+        return `${Math.floor(time / 60).toString().padStart(2, '0')}:${(time % 60).toFixed(1).padStart(4, '0')}`;
+    };
 
     const toggleFullScreen = () => {
         if (!document.fullscreenElement) {
@@ -68,6 +121,41 @@ export default function VideoDetailPage({ params }: { params: { id: string } }) 
             document.exitFullscreen();
         }
     };
+
+    // Smooth 60fps time tracking during playback for real-time skeleton / mesh animation
+    useEffect(() => {
+        let animId: number;
+        const vid = videoRef.current;
+        if (!vid) return;
+
+        const handlePlay = () => {
+            const step = () => {
+                if (vid && !vid.paused && !vid.ended) {
+                    setCurrentTime(vid.currentTime);
+                    animId = requestAnimationFrame(step);
+                }
+            };
+            animId = requestAnimationFrame(step);
+        };
+
+        const handlePauseOrSeek = () => {
+            cancelAnimationFrame(animId);
+            if (vid) setCurrentTime(vid.currentTime);
+        };
+
+        vid.addEventListener("play", handlePlay);
+        vid.addEventListener("pause", handlePauseOrSeek);
+        vid.addEventListener("seeking", handlePauseOrSeek);
+        vid.addEventListener("seeked", handlePauseOrSeek);
+
+        return () => {
+            cancelAnimationFrame(animId);
+            vid.removeEventListener("play", handlePlay);
+            vid.removeEventListener("pause", handlePauseOrSeek);
+            vid.removeEventListener("seeking", handlePauseOrSeek);
+            vid.removeEventListener("seeked", handlePauseOrSeek);
+        };
+    }, [video]);
 
     // 1. Fetch Video Metadata, Detections, Plates, and Captions
     useEffect(() => {
@@ -107,21 +195,27 @@ export default function VideoDetailPage({ params }: { params: { id: string } }) 
                     if (interval) clearInterval(interval);
                     
                     if (vidData.status === 'completed') {
-                        const [detRes, plateRes, captionRes] = await Promise.all([
+                        const [detRes, plateRes, captionRes, actionRes, sam3dRes] = await Promise.all([
                             fetch(`${API_BASE_URL}/videos/${params.id}/detections?operator_id=${operatorId}`),
                             fetch(`${API_BASE_URL}/videos/${params.id}/plates?operator_id=${operatorId}`),
-                            fetch(`${API_BASE_URL}/videos/${params.id}/captions?operator_id=${operatorId}`)
+                            fetch(`${API_BASE_URL}/videos/${params.id}/captions?operator_id=${operatorId}`),
+                            fetch(`${API_BASE_URL}/videos/${params.id}/actions?operator_id=${operatorId}`),
+                            fetch(`${API_BASE_URL}/videos/${params.id}/sam3d?operator_id=${operatorId}`)
                         ]);
                         
-                        const [detData, plateData, captionData] = await Promise.all([
+                        const [detData, plateData, captionData, actionData, sam3dData] = await Promise.all([
                             detRes.json(),
                             plateRes.json(),
-                            captionRes.json()
+                            captionRes.json(),
+                            actionRes.json(),
+                            sam3dRes.ok ? sam3dRes.json() : []
                         ]);
                         
                         setDetections(detData);
                         setPlates(plateData);
                         setCaptions(captionData);
+                        setActions(mergeActions(actionData));
+                        setSam3dPoses(Array.isArray(sam3dData) ? sam3dData : []);
                     }
                 }
             } catch (err) {
@@ -167,6 +261,13 @@ export default function VideoDetailPage({ params }: { params: { id: string } }) 
         if (matchingCaption) {
             setSelectedCaptionId(matchingCaption.id);
             setActiveTab("semantic");
+            return;
+        }
+
+        const matchingAction = actions.find(a => targetTime >= a.start_timestamp_sec && targetTime <= a.end_timestamp_sec);
+        if (matchingAction) {
+            setSelectedActionId(matchingAction.id);
+            setActiveTab("actions");
             return;
         }
 
@@ -224,6 +325,12 @@ export default function VideoDetailPage({ params }: { params: { id: string } }) 
         formData.append("process_tags", reprocessTags.toString());
         formData.append("process_ocr", reprocessOCR.toString());
         formData.append("process_semantic", reprocessSemantic.toString());
+        formData.append("process_pose", reprocessPose.toString());
+        formData.append("process_x3d", reprocessX3D.toString());
+        formData.append("process_sam3d", reprocessSAM3D.toString());
+        formData.append("process_pothole", reprocessPothole.toString());
+        formData.append("filter_pothole_on_road", reprocessFilterPothole.toString());
+        formData.append("tracker_type", reprocessTrackerType);
         if (operatorId !== null) formData.append("operator_id", operatorId.toString());
 
         try {
@@ -263,13 +370,33 @@ export default function VideoDetailPage({ params }: { params: { id: string } }) 
 
     const getFilteredItems = () => {
         const query = filterQuery.toLowerCase();
+        let items: any[] = [];
+        
         if (activeTab === "objects") {
-            return detections.filter(d => d.object_type.toLowerCase().includes(query));
+            items = detections.filter(d => d.object_type.toLowerCase().includes(query));
         } else if (activeTab === "plates") {
-            return plates.filter(p => p.plate_number.toLowerCase().includes(query));
-        } else {
-            return captions.filter(c => (c.caption || "").toLowerCase().includes(query));
+            items = plates.filter(p => p.plate_number.toLowerCase().includes(query));
+        } else if (activeTab === "semantic") {
+            items = captions.filter(c => (c.caption || "").toLowerCase().includes(query));
+        } else if (activeTab === "actions") {
+            items = actions.filter(a => a.action_class.toLowerCase().includes(query));
+        } else if (activeTab === "3dpose") {
+            items = sam3dPoses.filter(p => `track ${p.track_id} ${p.joint_angles?.posture || ""}`.toLowerCase().includes(query));
         }
+
+        // Float currently active items to the top
+        return items.sort((a, b) => {
+            const aActive = activeTab === "actions" 
+                ? currentTime >= a.start_timestamp_sec && currentTime <= a.end_timestamp_sec
+                : Math.abs(a.timestamp_sec - currentTime) < 0.25;
+            const bActive = activeTab === "actions"
+                ? currentTime >= b.start_timestamp_sec && currentTime <= b.end_timestamp_sec
+                : Math.abs(b.timestamp_sec - currentTime) < 0.25;
+            
+            if (aActive && !bActive) return -1;
+            if (!aActive && bActive) return 1;
+            return 0; // Maintain chronological order for others
+        });
     };
 
     const filteredItems = getFilteredItems();
@@ -296,8 +423,28 @@ export default function VideoDetailPage({ params }: { params: { id: string } }) 
             text: 'text-[#FBBC05]',
             border: 'border-[#FBBC05]/30',
             shadow: 'shadow-[0_0_12px_rgba(251,188,5,0.45)]'
+        },
+        actions: {
+            active: 'bg-[#E81123]',
+            hover: 'hover:bg-[#E81123]/60',
+            text: 'text-[#E81123]',
+            border: 'border-[#E81123]/30',
+            shadow: 'shadow-[0_0_12px_rgba(232,17,35,0.45)]'
+        },
+        "3dpose": {
+            active: 'bg-[#00E5FF]',
+            hover: 'hover:bg-[#00E5FF]/60',
+            text: 'text-[#00E5FF]',
+            border: 'border-[#00E5FF]/30',
+            shadow: 'shadow-[0_0_12px_rgba(0,229,255,0.45)]'
         }
-    }[activeTab];
+    }[activeTab] || {
+        active: 'bg-primary',
+        hover: 'hover:bg-primary/60',
+        text: 'text-primary',
+        border: 'border-primary/30',
+        shadow: 'shadow-none'
+    };
 
     // Generate chronologically grouped activity buckets for the timeline waveform
     const numBuckets = 72;
@@ -315,6 +462,10 @@ export default function VideoDetailPage({ params }: { params: { id: string } }) 
             items = plates.filter(p => p.timestamp_sec >= start && p.timestamp_sec < end);
         } else if (activeTab === "semantic") {
             items = captions.filter(c => c.timestamp_sec >= start && c.timestamp_sec < end);
+        } else if (activeTab === "actions") {
+            items = actions.filter(a => (start >= a.start_timestamp_sec && start < a.end_timestamp_sec) || (a.start_timestamp_sec >= start && a.start_timestamp_sec < end));
+        } else if (activeTab === "3dpose") {
+            items = sam3dPoses.filter(p => p.timestamp_sec >= start && p.timestamp_sec < end);
         }
         
         return {
@@ -354,6 +505,23 @@ export default function VideoDetailPage({ params }: { params: { id: string } }) 
         );
     }
 
+    const dedupedDetections = (() => {
+        const activeDets = detections.filter(d => Math.abs(d.timestamp_sec - currentTime) < 0.25);
+        const bestTimesByType: Record<string, number> = {};
+        activeDets.forEach(d => {
+            const diff = Math.abs(d.timestamp_sec - currentTime);
+            if (!(d.object_type in bestTimesByType)) {
+                bestTimesByType[d.object_type] = d.timestamp_sec;
+            } else {
+                const currentBestDiff = Math.abs(bestTimesByType[d.object_type] - currentTime);
+                if (diff < currentBestDiff) {
+                    bestTimesByType[d.object_type] = d.timestamp_sec;
+                }
+            }
+        });
+        return activeDets.filter(d => d.timestamp_sec === bestTimesByType[d.object_type]);
+    })();
+
     return (
         <Layout activePage="video" videoScope={video}>
             <div className="w-full px-4 md:px-margin-desktop pb-20">
@@ -386,15 +554,60 @@ export default function VideoDetailPage({ params }: { params: { id: string } }) 
                                     </div>
                                 </div>
 
-                                {/* Right Side: Actions (Overlays & Fullscreen) */}
-                                <div className="flex items-center gap-2.5 pointer-events-auto">
-                                    <button 
-                                        onClick={() => setShowOverlays(!showOverlays)} 
-                                        className={`p-1.5 bg-black/55 border rounded transition-all flex items-center justify-center ${showOverlays ? 'border-primary text-primary hover:border-primary/80' : 'border-white/10 text-white/80 hover:text-white hover:border-primary/50'}`}
-                                        title={showOverlays ? "Hide AI Overlays" : "Show AI Overlays"}
-                                    >
-                                        <span className="material-symbols-outlined text-[16px]">{showOverlays ? 'visibility' : 'visibility_off'}</span>
-                                    </button>
+                                {/* Right Side: Overlay Mode Switcher & Fullscreen */}
+                                <div className="flex items-center gap-2 pointer-events-auto">
+                                    {/* Segmented In-Video Overlay Switcher */}
+                                    <div className="flex items-center gap-0.5 bg-black/70 backdrop-blur-md rounded-md p-0.5 border border-outline-variant/30 text-xs shadow-lg">
+                                        <button 
+                                            onClick={() => { setOverlayMode("2d"); setShowOverlays(true); }}
+                                            className={`px-2 py-1 rounded text-[10px] font-bold transition-all flex items-center gap-1 ${
+                                                overlayMode === "2d" && showOverlays
+                                                    ? 'bg-primary text-on-primary shadow-xs'
+                                                    : 'text-white/70 hover:text-white'
+                                            }`}
+                                            title="2D Polygon Contours & Bounding Boxes"
+                                        >
+                                            <span>🔘</span> 2D Contour
+                                        </button>
+                                        {(video?.process_sam3d || sam3dPoses.length > 0) && (
+                                            <>
+                                                <button 
+                                                    onClick={() => { setOverlayMode("3d-mesh"); setShowOverlays(true); }}
+                                                    className={`px-2 py-1 rounded text-[10px] font-bold transition-all flex items-center gap-1 ${
+                                                        overlayMode === "3d-mesh" && showOverlays
+                                                            ? 'bg-[#00E5FF] text-[#0A0E17] shadow-xs font-black'
+                                                            : 'text-white/70 hover:text-[#00E5FF]'
+                                                    }`}
+                                                    title="Projected 3D Human Mesh Surface"
+                                                >
+                                                    <span>🧊</span> 3D Mesh
+                                                </button>
+                                                <button 
+                                                    onClick={() => { setOverlayMode("3d-skeleton"); setShowOverlays(true); }}
+                                                    className={`px-2 py-1 rounded text-[10px] font-bold transition-all flex items-center gap-1 ${
+                                                        overlayMode === "3d-skeleton" && showOverlays
+                                                            ? 'bg-[#00FFC2] text-[#0A0E17] shadow-xs font-black'
+                                                            : 'text-white/70 hover:text-[#00FFC2]'
+                                                    }`}
+                                                    title="70-Joint 3D Biomechanics Skeleton"
+                                                >
+                                                    <span>🦴</span> 3D Skeleton
+                                                </button>
+                                            </>
+                                        )}
+                                        <button 
+                                            onClick={() => { setOverlayMode("none"); setShowOverlays(false); }}
+                                            className={`px-1.5 py-1 rounded text-[10px] font-bold transition-all ${
+                                                overlayMode === "none" || !showOverlays
+                                                    ? 'bg-surface-variant text-white'
+                                                    : 'text-white/60 hover:text-white'
+                                            }`}
+                                            title="Hide All Overlays"
+                                        >
+                                            🚫 Off
+                                        </button>
+                                    </div>
+
                                     <button 
                                         onClick={toggleFullScreen} 
                                         className="p-1.5 bg-black/55 border border-white/10 hover:border-primary/50 rounded text-white/80 hover:text-white transition-all flex items-center justify-center"
@@ -414,10 +627,13 @@ export default function VideoDetailPage({ params }: { params: { id: string } }) 
                                     src={video.filepath.startsWith('http') ? video.filepath : `${API_BASE_URL}/uploads/${encodeURIComponent(video.filepath.split('\\').pop() || video.filepath.split('/').pop() || "")}`}
                                     onTimeUpdate={(e) => setCurrentTime(e.currentTarget.currentTime)}
                                     onPlay={() => {
+                                        setIsPlaying(true);
                                         setSelectedDetectionId(null);
                                         setSelectedPlateId(null);
                                         setSelectedCaptionId(null);
                                     }}
+                                    onPause={() => setIsPlaying(false)}
+                                    onEnded={() => setIsPlaying(false)}
                                     onLoadedMetadata={(e) => {
                                         setVideoSize({ width: e.currentTarget.videoWidth, height: e.currentTarget.videoHeight });
                                     }}
@@ -425,20 +641,32 @@ export default function VideoDetailPage({ params }: { params: { id: string } }) 
                                     Your browser does not support the video tag.
                                 </video>
                                 
-                                {/* Bounding Boxes / Polygons Overlay */}
+                                {/* In-Video 3D/2D Dynamic Overlays */}
                                 {showOverlays && (
                                     <div className="absolute m-auto top-0 bottom-0 left-0 right-0 max-w-full max-h-full pointer-events-none z-20" style={{ aspectRatio: `${videoSize.width} / ${videoSize.height}` }}>
-                                    
-                                    {/* SVG Polygons for Segmented Detections */}
-                                    <svg
-                                        className="absolute inset-0 w-full h-full pointer-events-none z-10"
-                                        viewBox="0 0 100 100"
-                                        preserveAspectRatio="none"
-                                    >
-                                        {detections.filter(d => Math.abs(d.timestamp_sec - currentTime) < 0.25).map((det, i) => {
-                                            if (!det.segmentation_json) return null;
-                                            
-                                            let points: [number, number][] = [];
+                                        <VideoPoseOverlay
+                                            currentTime={currentTime}
+                                            overlayMode={overlayMode}
+                                            detections={dedupedDetections}
+                                            sam3dPoses={sam3dPoses}
+                                            selectedDetectionId={selectedDetectionId}
+                                            selectedTrackId={selected3DTrackId}
+                                            videoSize={videoSize}
+                                        />
+                                        
+                                        {/* 2D Specific SVGs (Polygons, Fallback Boxes, YOLO 2D Skeleton) */}
+                                        {overlayMode === "2d" && (
+                                            <>
+                                                {/* SVG Polygons for Segmented Detections */}
+                                                <svg
+                                                    className="absolute inset-0 w-full h-full pointer-events-none z-10"
+                                                    viewBox="0 0 100 100"
+                                                    preserveAspectRatio="none"
+                                                >
+                                            {dedupedDetections.map((det, i) => {
+                                                if (!det.segmentation_json) return null;
+                                                
+                                                let points: [number, number][] = [];
                                             try {
                                                 points = typeof det.segmentation_json === 'string' 
                                                     ? JSON.parse(det.segmentation_json) 
@@ -490,7 +718,9 @@ export default function VideoDetailPage({ params }: { params: { id: string } }) 
                                     </svg>
 
                                     {/* HTML labels for segmented detections */}
-                                    {detections.filter(d => Math.abs(d.timestamp_sec - currentTime) < 0.25 && d.segmentation_json).map((det, i) => {
+                                    {dedupedDetections.map((det, i) => {
+                                        if (!det.segmentation_json) return null;
+                                        
                                         let points: [number, number][] = [];
                                         try {
                                             points = typeof det.segmentation_json === 'string'
@@ -541,13 +771,23 @@ export default function VideoDetailPage({ params }: { params: { id: string } }) 
                                                     scale: isSelected ? '1.1' : '1'
                                                 }}
                                             >
-                                                {det.object_type} {det.track_id !== null && `#${det.track_id}`} {(det.confidence * 100).toFixed(0)}%
+                                                <div className="flex flex-col gap-0.5">
+                                                    <div>{det.object_type} {det.track_id !== null && `#${det.track_id}`} {(det.confidence * 100).toFixed(0)}%</div>
+                                                    {(() => {
+                                                        const act = actions.find(a => a.track_id === det.track_id && currentTime >= a.start_timestamp_sec && currentTime <= a.end_timestamp_sec);
+                                                        if (act) {
+                                                            return <div className="text-[#E81123] font-bold">🏃 {act.action_class} ({(act.confidence * 100).toFixed(0)}%)</div>;
+                                                        }
+                                                        return null;
+                                                    })()}
+                                                </div>
                                             </div>
                                         );
                                     })}
 
                                     {/* Fallback Bounding Boxes */}
-                                    {detections.filter(d => Math.abs(d.timestamp_sec - currentTime) < 0.25 && !d.segmentation_json).map((det, i) => {
+                                    {dedupedDetections.map((det, i) => {
+                                        if (det.segmentation_json) return null;
                                         let box = null;
                                         try {
                                             if (det.bbox_json) {
@@ -597,7 +837,16 @@ export default function VideoDetailPage({ params }: { params: { id: string } }) 
                                                         scale: isSelected ? '1.05' : '1'
                                                     }}
                                                 >
-                                                    {det.object_type} {det.track_id !== null && `#${det.track_id}`} {(det.confidence * 100).toFixed(0)}%
+                                                <div className="flex flex-col gap-0.5">
+                                                    <div>{det.object_type} {det.track_id !== null && `#${det.track_id}`} {(det.confidence * 100).toFixed(0)}%</div>
+                                                    {(() => {
+                                                        const act = actions.find(a => a.track_id === det.track_id && currentTime >= a.start_timestamp_sec && currentTime <= a.end_timestamp_sec);
+                                                        if (act) {
+                                                            return <div className="text-[#E81123] font-bold">🏃 {act.action_class} ({(act.confidence * 100).toFixed(0)}%)</div>;
+                                                        }
+                                                        return null;
+                                                    })()}
+                                                </div>
                                                 </div>
                                             </div>
                                         );
@@ -659,8 +908,83 @@ export default function VideoDetailPage({ params }: { params: { id: string } }) 
                                             </div>
                                         );
                                     })}
-                                    </div>
+
+                                    {/* Pose Keypoints (Cyan) */}
+                                    {dedupedDetections.map((det, i) => {
+                                        if (!det.keypoints_json) return null;
+                                        let keypoints: [number, number, number][] = [];
+                                        try {
+                                            keypoints = typeof det.keypoints_json === 'string'
+                                                ? JSON.parse(det.keypoints_json)
+                                                : det.keypoints_json;
+                                        } catch (e) {}
+
+                                        if (!keypoints || keypoints.length === 0) return null;
+
+                                        const isSelected = det.id === selectedDetectionId;
+                                        const hasSelection = selectedDetectionId !== null;
+                                        const opacity = hasSelection && !isSelected ? 0.2 : 1;
+
+                                        const SKELETON_EDGES = [
+                                            [15, 13], [13, 11], [16, 14], [14, 12], [11, 12],
+                                            [5, 11], [6, 12], [5, 6], [5, 7], [6, 8], [7, 9],
+                                            [8, 10], [1, 2], [0, 1], [0, 2], [1, 3], [2, 4],
+                                            [3, 5], [4, 6]
+                                        ];
+
+                                        return (
+                                            <svg
+                                                key={`pose-${i}`}
+                                                className="absolute inset-0 w-full h-full pointer-events-none z-30"
+                                                viewBox="0 0 100 100"
+                                                preserveAspectRatio="none"
+                                                style={{ opacity }}
+                                            >
+                                                {showSkeleton && SKELETON_EDGES.map(([u, v], eIdx) => {
+                                                    const kp1 = keypoints[u];
+                                                    const kp2 = keypoints[v];
+                                                    if (!kp1 || !kp2) return null;
+                                                    if (kp1[2] < 0.3 || kp2[2] < 0.3) return null;
+                                                    return (
+                                                        <line
+                                                            key={`edge-${eIdx}`}
+                                                            x1={kp1[0] * 100}
+                                                            y1={kp1[1] * 100}
+                                                            x2={kp2[0] * 100}
+                                                            y2={kp2[1] * 100}
+                                                            stroke="#00FFFF"
+                                                            strokeWidth="0.3"
+                                                            vectorEffect="non-scaling-stroke"
+                                                            style={{ filter: isSelected ? 'drop-shadow(0px 0px 4px #00FFFF)' : 'none' }}
+                                                        />
+                                                    );
+                                                })}
+                                                {keypoints.map((kp, kIdx) => {
+                                                    const [x, y, conf] = kp;
+                                                    if (conf < 0.3) return null; // Filter out low-confidence keypoints
+                                                    return (
+                                                        <circle
+                                                            key={`kp-${kIdx}`}
+                                                            cx={x * 100}
+                                                            cy={y * 100}
+                                                            r="0.5"
+                                                            fill="#00FFFF"
+                                                            stroke="#000000"
+                                                            strokeWidth="0.1"
+                                                            vectorEffect="non-scaling-stroke"
+                                                            style={{
+                                                                filter: isSelected ? 'drop-shadow(0px 0px 4px #00FFFF)' : 'none'
+                                                            }}
+                                                        />
+                                                    );
+                                                })}
+                                            </svg>
+                                        );
+                                    })}
+                                    </>
                                 )}
+                                </div>
+                            )}
                             </div>
                         </div>
 
@@ -696,6 +1020,8 @@ export default function VideoDetailPage({ params }: { params: { id: string } }) 
                                                         setSelectedPlateId(bucket.items[0].id);
                                                     } else if (activeTab === "semantic") {
                                                         setSelectedCaptionId(bucket.items[0].id);
+                                                    } else if (activeTab === "actions") {
+                                                        setSelectedActionId(bucket.items[0].id);
                                                     }
                                                 }
                                             }}
@@ -818,8 +1144,39 @@ export default function VideoDetailPage({ params }: { params: { id: string } }) 
                                                     </label>
                                                     <label className="flex items-center gap-2 cursor-pointer text-[12px] font-bold">
                                                         <input type="checkbox" checked={reprocessSemantic} onChange={e => setReprocessSemantic(e.target.checked)} className="accent-primary" />
-                                                        Semantic Search
+                                                        Generate Semantics
                                                     </label>
+                                                    <label className={`flex items-center gap-2 cursor-pointer text-[12px] font-bold ${!reprocessTags ? 'opacity-50' : ''}`}>
+                                                        <input type="checkbox" checked={reprocessPose} onChange={e => setReprocessPose(e.target.checked)} disabled={!reprocessTags} className="accent-primary" />
+                                                        Pose (YOLO Pose)
+                                                    </label>
+                                                    <label className={`flex items-center gap-2 cursor-pointer text-[12px] font-bold ${!reprocessTags ? 'opacity-50' : ''}`}>
+                                                        <input type="checkbox" checked={reprocessX3D} onChange={e => setReprocessX3D(e.target.checked)} disabled={!reprocessTags} className="accent-primary" />
+                                                        Neural Motion (X3D)
+                                                    </label>
+                                                    <label className="flex items-center gap-2 cursor-pointer text-[12px] font-bold text-[#00E5FF]">
+                                                        <input type="checkbox" checked={reprocessSAM3D} onChange={e => setReprocessSAM3D(e.target.checked)} className="accent-[#00E5FF]" />
+                                                        🧊 SAM 3D Body Mesh & Pose
+                                                    </label>
+                                                    <label className="flex items-center gap-2 cursor-pointer text-[12px] font-bold mt-2 pt-2 border-t border-outline-variant/20">
+                                                        <input type="checkbox" checked={reprocessPothole} onChange={e => setReprocessPothole(e.target.checked)} className="accent-primary" />
+                                                        Pothole Damage
+                                                    </label>
+                                                    <label className={`flex items-center gap-2 cursor-pointer text-[12px] font-bold ${!reprocessPothole ? 'opacity-50' : ''}`}>
+                                                        <input type="checkbox" checked={reprocessFilterPothole} onChange={e => setReprocessFilterPothole(e.target.checked)} disabled={!reprocessPothole} className="accent-primary" />
+                                                        Strict Off-Road Filtering (SegFormer)
+                                                    </label>
+                                                </div>
+                                                <div className="space-y-2 mb-4">
+                                                    <label className="text-[12px] font-bold text-on-surface">Tracking Algorithm:</label>
+                                                    <select 
+                                                        className="w-full bg-surface-variant text-on-surface text-[12px] p-1.5 rounded outline-none border border-outline-variant/30 focus:border-primary transition-colors cursor-pointer"
+                                                        value={reprocessTrackerType}
+                                                        onChange={(e) => setReprocessTrackerType(e.target.value)}
+                                                    >
+                                                        <option value="bytetrack.yaml">ByteTrack (Fast)</option>
+                                                        <option value="botsort.yaml">BoT-SORT (Accurate)</option>
+                                                    </select>
                                                 </div>
                                                 <div className="flex gap-2">
                                                     <button onClick={() => setShowReprocess(false)} className="flex-1 py-1.5 text-[11px] font-bold bg-surface hover:bg-surface-variant rounded">Cancel</button>
@@ -841,7 +1198,7 @@ export default function VideoDetailPage({ params }: { params: { id: string } }) 
 
                                         {/* Export CSV */}
                                         <button 
-                                            onClick={handleExportCSV}
+                                            onClick={handleExportCSV} 
                                             className="p-1.5 border border-outline-variant/20 rounded text-on-surface-variant hover:bg-surface-container-highest hover:text-white transition-colors flex items-center justify-center"
                                             title="Export CSV"
                                         >
@@ -849,59 +1206,99 @@ export default function VideoDetailPage({ params }: { params: { id: string } }) 
                                         </button>
                                     </div>
                                 </h3>
-                                <div className="relative">
-                                    <span className="material-symbols-outlined absolute left-3 top-1/2 -translate-y-1/2 text-[18px] text-on-surface-variant">search</span>
-                                    <input 
-                                        type="text"
-                                        placeholder={
-                                            activeTab === "objects" 
-                                                ? "Filter classes..." 
-                                                : activeTab === "plates" 
-                                                    ? "Search plates..." 
-                                                    : "Search scenes..."
-                                        } 
-                                        value={filterQuery}
-                                        onChange={(e) => setFilterQuery(e.target.value)}
-                                        className="w-full bg-surface-container border border-outline-variant/20 rounded px-10 py-2.5 text-[13px] text-on-surface placeholder:text-on-surface-variant/50 focus:outline-none focus:border-primary/50 transition-colors"
-                                    />
+                                <div className="relative mb-3">
+                                    {activeTab !== "3dpose" ? (
+                                        <div className="relative">
+                                            <span className="material-symbols-outlined absolute left-3 top-1/2 -translate-y-1/2 text-[18px] text-on-surface-variant">search</span>
+                                            <input 
+                                                type="text"
+                                                placeholder={
+                                                    activeTab === "objects" 
+                                                        ? "Filter classes..." 
+                                                        : activeTab === "plates" 
+                                                            ? "Search plates..." 
+                                                            : activeTab === "semantic"
+                                                                ? "Search scenes..."
+                                                                : "Search actions..."
+                                                } 
+                                                value={filterQuery}
+                                                onChange={(e) => setFilterQuery(e.target.value)}
+                                                className="w-full bg-surface-container border border-outline-variant/20 rounded px-10 py-2.5 text-[13px] text-on-surface placeholder:text-on-surface-variant/50 focus:outline-none focus:border-primary/50 transition-colors"
+                                            />
+                                        </div>
+                                    ) : (
+                                        <div className="flex items-center justify-between px-3 py-2 bg-[#00E5FF]/10 rounded border border-[#00E5FF]/20 text-xs">
+                                            <div className="flex items-center gap-2 text-[#00E5FF] font-bold">
+                                                <span className="material-symbols-outlined text-[18px]">view_in_ar</span>
+                                                <span>3D Motion Simulation Active</span>
+                                            </div>
+                                            <span className="text-[10px] font-mono text-[#00E5FF]/80">60 FPS Real-time</span>
+                                        </div>
+                                    )}
                                 </div>
-                            </div>
 
-                            {/* Tabs Navigation */}
-                            <div className="flex border-b border-outline-variant/10 bg-surface-container-low/20 px-4 mb-3">
-                                <button 
-                                    onClick={() => { setActiveTab("objects"); setFilterQuery(""); }}
-                                    className={`flex-grow py-3 text-[11px] font-bold uppercase tracking-wider flex items-center justify-center gap-1.5 border-b-2 transition-all ${
-                                        activeTab === "objects" 
-                                            ? "border-primary text-primary" 
-                                            : "border-transparent text-on-surface-variant hover:text-on-surface"
-                                    }`}
-                                >
-                                    <span className="material-symbols-outlined text-[15px]">sell</span>
-                                    Objects ({detections.length})
-                                </button>
-                                <button 
-                                    onClick={() => { setActiveTab("plates"); setFilterQuery(""); }}
-                                    className={`flex-grow py-3 text-[11px] font-bold uppercase tracking-wider flex items-center justify-center gap-1.5 border-b-2 transition-all ${
-                                        activeTab === "plates" 
-                                            ? "border-[#34A853] text-[#34A853]" 
-                                            : "border-transparent text-on-surface-variant hover:text-on-surface"
-                                    }`}
-                                >
-                                    <span className="material-symbols-outlined text-[15px]">badge</span>
-                                    Plates ({plates.length})
-                                </button>
-                                <button 
-                                    onClick={() => { setActiveTab("semantic"); setFilterQuery(""); }}
-                                    className={`flex-grow py-3 text-[11px] font-bold uppercase tracking-wider flex items-center justify-center gap-1.5 border-b-2 transition-all ${
-                                        activeTab === "semantic" 
-                                            ? "border-[#FBBC05] text-[#FBBC05]" 
-                                            : "border-transparent text-on-surface-variant hover:text-on-surface"
-                                    }`}
-                                >
-                                    <span className="material-symbols-outlined text-[15px]">description</span>
-                                    Semantic ({captions.length})
-                                </button>
+                                {/* Tabs Navigation */}
+                                <div className="flex border-b border-outline-variant/10 bg-surface-container-low/20 px-2 mb-3 overflow-x-auto no-scrollbar">
+                                    <button 
+                                        onClick={() => { setActiveTab("objects"); setFilterQuery(""); }}
+                                        className={`flex-grow py-3 px-2 text-[11px] font-bold uppercase tracking-wider flex items-center justify-center gap-1.5 border-b-2 transition-all whitespace-nowrap ${
+                                            activeTab === "objects" 
+                                                ? "border-primary text-primary" 
+                                                : "border-transparent text-on-surface-variant hover:text-on-surface"
+                                        }`}
+                                    >
+                                        <span className="material-symbols-outlined text-[15px]">sell</span>
+                                        Objects ({detections.length})
+                                    </button>
+                                    <button 
+                                        onClick={() => { setActiveTab("plates"); setFilterQuery(""); }}
+                                        className={`flex-grow py-3 px-2 text-[11px] font-bold uppercase tracking-wider flex items-center justify-center gap-1.5 border-b-2 transition-all whitespace-nowrap ${
+                                            activeTab === "plates" 
+                                                ? "border-[#34A853] text-[#34A853]" 
+                                                : "border-transparent text-on-surface-variant hover:text-on-surface"
+                                        }`}
+                                    >
+                                        <span className="material-symbols-outlined text-[15px]">badge</span>
+                                        Plates ({plates.length})
+                                    </button>
+                                    <button 
+                                        onClick={() => { setActiveTab("semantic"); setFilterQuery(""); }}
+                                        className={`flex-grow py-3 px-2 text-[11px] font-bold uppercase tracking-wider flex items-center justify-center gap-1.5 border-b-2 transition-all whitespace-nowrap ${
+                                            activeTab === "semantic" 
+                                                ? "border-[#FBBC05] text-[#FBBC05]" 
+                                                : "border-transparent text-on-surface-variant hover:text-on-surface"
+                                        }`}
+                                    >
+                                        <span className="material-symbols-outlined text-[15px]">description</span>
+                                        Semantic ({captions.length})
+                                    </button>
+                                    <button 
+                                        onClick={() => { setActiveTab("actions"); setFilterQuery(""); }}
+                                        className={`flex-grow py-3 px-2 text-[11px] font-bold uppercase tracking-wider flex items-center justify-center gap-1.5 border-b-2 transition-all whitespace-nowrap ${
+                                            activeTab === "actions" 
+                                                ? "border-[#E81123] text-[#E81123]" 
+                                                : "border-transparent text-on-surface-variant hover:text-on-surface"
+                                        }`}
+                                    >
+                                        <span className="material-symbols-outlined text-[15px]">directions_run</span>
+                                        Actions ({actions.length})
+                                    </button>
+
+                                    {/* Conditional 5th Tab: SAM 3D Pose & Mesh */}
+                                    {(video?.process_sam3d || sam3dPoses.length > 0) && (
+                                        <button 
+                                            onClick={() => { setActiveTab("3dpose"); setFilterQuery(""); }}
+                                            className={`flex-grow py-3 px-2 text-[11px] font-bold uppercase tracking-wider flex items-center justify-center gap-1.5 border-b-2 transition-all whitespace-nowrap ${
+                                                activeTab === "3dpose" 
+                                                ? "border-[#00E5FF] text-[#00E5FF] bg-[#00E5FF]/10 shadow-[0_0_12px_rgba(0,229,255,0.2)]" 
+                                                    : "border-transparent text-[#00E5FF]/70 hover:text-[#00E5FF]"
+                                            }`}
+                                        >
+                                            <span className="material-symbols-outlined text-[15px]">view_in_ar</span>
+                                            3D Mesh
+                                        </button>
+                                    )}
+                                </div>
                             </div>
 
                             <div className="flex-1 overflow-y-auto px-4 pb-4 space-y-2.5 custom-scrollbar">
@@ -982,6 +1379,73 @@ export default function VideoDetailPage({ params }: { params: { id: string } }) 
                                     </div>
                                 ) : (
                                     <>
+                                        {/* ── 5th TAB: 3D MESH & POSE PANEL ── */}
+                                        {activeTab === "3dpose" && (
+                                            <div className="space-y-3 animate-in fade-in duration-300">
+                                                {/* Dedicated 3D Digital Twin Motion Player with On-Player Angles */}
+                                                <ThreeDPoseViewer
+                                                    poses={sam3dPoses}
+                                                    currentTime={currentTime}
+                                                    duration={video?.duration || 14}
+                                                    isPlaying={isPlaying}
+                                                    onTogglePlay={() => {
+                                                        if (videoRef.current) {
+                                                            if (videoRef.current.paused) {
+                                                                videoRef.current.play();
+                                                            } else {
+                                                                videoRef.current.pause();
+                                                            }
+                                                        }
+                                                    }}
+                                                    onSeek={(t) => {
+                                                        if (videoRef.current) {
+                                                            videoRef.current.currentTime = t;
+                                                            setCurrentTime(t);
+                                                        }
+                                                    }}
+                                                    selectedTrackId={selected3DTrackId}
+                                                    onSelectTrackId={(tId) => setSelected3DTrackId(tId)}
+                                                />
+                                            </div>
+                                        )}
+
+                                        {activeTab === "actions" && filteredItems.map((act, i) => {
+                                            const isActive = currentTime >= act.start_timestamp_sec && currentTime <= act.end_timestamp_sec;
+                                            const isSelected = act.id === selectedActionId;
+                                            
+                                            return (
+                                                <div 
+                                                    key={`act-${i}`} 
+                                                    onClick={() => {
+                                                        jumpToTime(act.start_timestamp_sec);
+                                                        setSelectedActionId(act.id);
+                                                    }}
+                                                    className={`p-3.5 rounded-lg border cursor-pointer transition-all duration-300 ${
+                                                        isSelected
+                                                            ? 'bg-surface-container-highest border-[#E81123] shadow-[0_0_15px_rgba(232,17,35,0.35)] scale-[1.01] text-white'
+                                                            : isActive 
+                                                                ? `bg-surface-container-highest border-primary/50 shadow-[0_0_10px_rgba(66,133,244,0.1)]` 
+                                                                : 'bg-surface hover:bg-surface-variant border-outline-variant/10 text-on-surface'
+                                                    }`}
+                                                >
+                                                    <div className="flex justify-between items-start mb-1.5">
+                                                        <div className="flex items-center gap-2">
+                                                            <span className={`material-symbols-outlined text-[16px] ${isActive || isSelected ? 'text-primary' : 'text-on-surface-variant'}`}>
+                                                                directions_run
+                                                            </span>
+                                                            <span className="text-[13px] font-bold tracking-wide capitalize">{act.action_class}</span>
+                                                        </div>
+                                                        <span className="text-[11px] font-mono text-on-surface-variant/70">{(act.confidence * 100).toFixed(0)}%</span>
+                                                    </div>
+                                                    <div className="flex justify-between items-center mt-3 pt-2 border-t border-outline-variant/5">
+                                                        <span className="text-[11px] font-mono font-medium text-on-surface-variant/80 bg-surface px-1.5 py-0.5 rounded border border-outline-variant/10">
+                                                            {formatTime(act.start_timestamp_sec)} - {formatTime(act.end_timestamp_sec)}
+                                                        </span>
+                                                        <span className="text-[10px] uppercase font-bold text-on-surface-variant/50">TRACK #{act.track_id}</span>
+                                                    </div>
+                                                </div>
+                                            );
+                                        })}
                                         {activeTab === "objects" && filteredItems.map((det, i) => {
                                             const isLowConf = det.confidence < 0.6;
                                             const isActive = Math.abs(det.timestamp_sec - currentTime) < 0.25;
@@ -1009,6 +1473,15 @@ export default function VideoDetailPage({ params }: { params: { id: string } }) 
                                                             </span>
                                                             <span className={`font-bold text-[13px] capitalize ${isLowConf ? 'text-error' : 'text-on-surface'}`}>
                                                                 {det.object_type}
+                                                                {det.severity && (
+                                                                    <span className={`text-[9px] uppercase tracking-wider font-bold px-1.5 py-0.5 rounded ml-2 ${
+                                                                        det.severity === 'High' ? 'bg-error/20 text-error' :
+                                                                        det.severity === 'Medium' ? 'bg-[#FBBC05]/20 text-[#FBBC05]' :
+                                                                        'bg-[#34A853]/20 text-[#34A853]'
+                                                                    }`}>
+                                                                        Severity: {det.severity}
+                                                                    </span>
+                                                                )}
                                                                 {det.track_id !== null && (
                                                                     <span className="text-[10px] font-mono text-primary bg-primary/10 px-1 rounded ml-1">#{det.track_id.toString().padStart(2, '0')}</span>
                                                                 )}
@@ -1094,7 +1567,7 @@ export default function VideoDetailPage({ params }: { params: { id: string } }) 
                                                             {Math.floor(caption.timestamp_sec / 60).toString().padStart(2, '0')}:{(caption.timestamp_sec % 60).toFixed(1).padStart(4, '0')}
                                                         </span>
                                                         <span className="text-[8px] font-bold tracking-wider text-[#FBBC05] bg-[#FBBC05]/10 px-2 py-0.5 rounded uppercase border border-[#FBBC05]/20">
-                                                            SigLIP Frame
+                                                            PaliGemma Caption
                                                         </span>
                                                     </div>
                                                 </div>

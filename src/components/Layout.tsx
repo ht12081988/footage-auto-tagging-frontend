@@ -14,7 +14,7 @@ function SearchSync({ setSearchQuery }: { setSearchQuery: (q: string) => void })
     return null;
 }
 
-export default function Layout({ children, activePage, videoScope }: { children: React.ReactNode, activePage?: 'upload' | 'archives' | 'search' | 'video', videoScope?: any }) {
+export default function Layout({ children, activePage, videoScope }: { children: React.ReactNode, activePage?: 'upload' | 'archives' | 'search' | 'video' | 'metrics' | 'rules', videoScope?: any }) {
     const [operator, setOperator] = useState<any>(null);
     const [isSidebarOpen, setIsSidebarOpen] = useState(true);
     const [searchQuery, setSearchQuery] = useState("");
@@ -328,6 +328,16 @@ export default function Layout({ children, activePage, videoScope }: { children:
                     <a onClick={() => router.push('/settings')} className={`flex items-center gap-3 px-4 py-3 rounded-lg transition-all duration-200 cursor-pointer select-none ${activePage === 'search' ? 'bg-primary-container/20 text-primary border-r-4 border-primary font-semibold' : 'text-on-surface-variant hover:text-on-surface hover:bg-surface-variant/40'}`}>
                         <span className="material-symbols-outlined">settings</span>
                         <span>Detection Targets</span>
+                    </a>
+
+                    <a onClick={() => router.push('/metrics')} className={`flex items-center gap-3 px-4 py-3 rounded-lg transition-all duration-200 cursor-pointer select-none ${activePage === 'metrics' ? 'bg-primary-container/20 text-primary border-r-4 border-primary font-semibold' : 'text-on-surface-variant hover:text-on-surface hover:bg-surface-variant/40'}`}>
+                        <span className="material-symbols-outlined">fitness_center</span>
+                        <span>Metrics Master</span>
+                    </a>
+
+                    <a onClick={() => router.push('/rules')} className={`flex items-center gap-3 px-4 py-3 rounded-lg transition-all duration-200 cursor-pointer select-none ${activePage === 'rules' ? 'bg-primary-container/20 text-primary border-r-4 border-primary font-semibold' : 'text-on-surface-variant hover:text-on-surface hover:bg-surface-variant/40'}`}>
+                        <span className="material-symbols-outlined">rule</span>
+                        <span>Rules Engine</span>
                     </a>
                 </nav>
 
